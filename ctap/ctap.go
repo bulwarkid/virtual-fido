@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/bulwarkid/virtual-fido/cose"
 	"github.com/bulwarkid/virtual-fido/crypto"
@@ -56,6 +58,7 @@ const (
 	ctap2ErrInvalidCBOR          ctapStatusCode = 0x12
 	ctap2ErrNoCredentials        ctapStatusCode = 0x2E
 	ctap2ErrOperationDenied      ctapStatusCode = 0x27
+	ctap2ErrNotAllowed           ctapStatusCode = 0x30
 	ctap2ErrMissingParam         ctapStatusCode = 0x14
 	ctap2ErrPINInvalid           ctapStatusCode = 0x31
 	ctap2ErrPINBlocked           ctapStatusCode = 0x32
@@ -91,6 +94,17 @@ type CTAPClient interface {
 
 type CTAPServer struct {
 	client CTAPClient
+
+	// nextAssertionLock guards nextAssertion: commands arriving on different
+	// CTAPHID channels can run concurrently.
+	nextAssertionLock sync.Mutex
+	// nextAssertion holds the credentials still to be returned by
+	// authenticatorGetNextAssertion, or nil.
+	nextAssertion *pendingAssertions
+	// assertionGeneration changes whenever a command other than
+	// authenticatorGetNextAssertion arrives. A getAssertion that waited for
+	// approval uses it to notice that another command arrived meanwhile.
+	assertionGeneration uint64
 }
 
 func NewCTAPServer(client CTAPClient) *CTAPServer {
@@ -100,6 +114,10 @@ func NewCTAPServer(client CTAPClient) *CTAPServer {
 func (server *CTAPServer) HandleMessage(data []byte) []byte {
 	command := ctapCommand(data[0])
 	ctapLogger.Printf("CTAP COMMAND: %s\n\n", ctapCommandDescriptions[command])
+	if command != ctapCommandGetNextAssertion {
+		// Any other command ends a getNextAssertion sequence.
+		server.endAssertionSequence()
+	}
 	switch command {
 	case ctapCommandMakeCredential:
 		return server.handleMakeCredential(data[1:])
@@ -107,6 +125,8 @@ func (server *CTAPServer) HandleMessage(data []byte) []byte {
 		return server.handleGetInfo()
 	case ctapCommandGetAssertion:
 		return server.handleGetAssertion(data[1:])
+	case ctapCommandGetNextAssertion:
+		return server.handleGetNextAssertion()
 	case ctapCommandClientPIN:
 		return server.handleClientPIN(data[1:])
 	default:
@@ -315,14 +335,15 @@ type getAssertionArgs struct {
 }
 
 type getAssertionResponse struct {
-	Credential        *webauthn.PublicKeyCredentialDescriptor `cbor:"1,keyasint,omitempty"`
-	AuthenticatorData []byte                                  `cbor:"2,keyasint"`
-	Signature         []byte                                  `cbor:"3,keyasint"`
-	//User                *PublicKeyCrendentialUserEntity `cbor:"4,keyasint,omitempty"`
-	//NumberOfCredentials int32 `cbor:"5,keyasint"`
+	Credential          *webauthn.PublicKeyCredentialDescriptor `cbor:"1,keyasint,omitempty"`
+	AuthenticatorData   []byte                                  `cbor:"2,keyasint"`
+	Signature           []byte                                  `cbor:"3,keyasint"`
+	User                *getAssertionUser                       `cbor:"4,keyasint,omitempty"`
+	NumberOfCredentials int                                     `cbor:"5,keyasint,omitempty"`
 }
 
 func (server *CTAPServer) handleGetAssertion(data []byte) []byte {
+	generation := server.currentAssertionGeneration()
 	var flags authDataFlags = 0
 	var args getAssertionArgs
 	err := cbor.Unmarshal(data, &args)
@@ -345,31 +366,88 @@ func (server *CTAPServer) handleGetAssertion(data []byte) []byte {
 		}
 	}
 
-	credentialSource := server.client.GetAssertionSource(args.RPID, args.AllowList)
-	unsafeCtapLogger.Printf("CREDENTIAL SOURCE: %#v\n\n", credentialSource)
-	if credentialSource == nil {
-		ctapLogger.Printf("ERROR: No Credentials\n\n")
-		return []byte{byte(ctap2ErrNoCredentials)}
+	// Without an allowList the platform is asking for the accounts stored on
+	// the authenticator (username-less sign-in).
+	discoverable := len(args.AllowList) == 0
+	userVerified := flags&authDataFlagUserVerified != 0
+
+	// first is the credential answering this request; remaining are returned
+	// by authenticatorGetNextAssertion.
+	var first *identities.CredentialSource
+	var remaining [][]byte
+	lister, canList := server.client.(AssertionSourceLister)
+	if canList {
+		allowList := args.AllowList
+		if discoverable {
+			allowList = nil
+		}
+		candidates := lister.ListAssertionSources(args.RPID, allowList)
+		if len(candidates) == 0 {
+			ctapLogger.Printf("ERROR: No Credentials\n\n")
+			return []byte{byte(ctap2ErrNoCredentials)}
+		}
+		if !discoverable {
+			// The relying party named the credentials it accepts; one
+			// assertion is enough.
+			candidates = candidates[:1]
+		}
+		first = candidates[0]
+		for _, candidate := range candidates[1:] {
+			remaining = append(remaining, candidate.ID)
+		}
+	} else {
+		first = server.client.GetAssertionSource(args.RPID, args.AllowList)
+		if first == nil {
+			ctapLogger.Printf("ERROR: No Credentials\n\n")
+			return []byte{byte(ctap2ErrNoCredentials)}
+		}
 	}
+	unsafeCtapLogger.Printf("CREDENTIAL SOURCE: %#v\n\n", first)
+	total := 1 + len(remaining)
 
 	if args.Options.UserPresence == nil || *args.Options.UserPresence {
-		if !server.client.ApproveAccountLogin(credentialSource) {
+		approved := false
+		if approver, ok := server.client.(AccountChoiceApprover); ok && total > 1 {
+			approved = approver.ApproveAccountChoice(args.RPID, total)
+		} else {
+			approved = server.client.ApproveAccountLogin(first)
+		}
+		if !approved {
 			ctapLogger.Printf("ERROR: Unapproved action (Account login)")
 			return []byte{byte(ctap2ErrOperationDenied)}
 		}
 		flags = flags | authDataFlagUserPresent
 	}
 
-	authData := makeAuthData(args.RPID, credentialSource, nil, flags)
-	signature := credentialSource.PrivateKey.Sign(util.Concat(authData, args.ClientDataHash))
+	if canList {
+		// Select the credential only now, after approval: this advances and
+		// saves its signature counter.
+		first = server.selectAssertionSource(args.RPID, first.ID)
+		if first == nil {
+			ctapLogger.Printf("ERROR: No Credentials\n\n")
+			return []byte{byte(ctap2ErrNoCredentials)}
+		}
+	}
 
-	credentialDescriptor := credentialSource.CTAPDescriptor()
-	response := getAssertionResponse{
-		Credential:        &credentialDescriptor,
-		AuthenticatorData: authData,
-		Signature:         signature,
-		//User:                credentialSource.User,
-		//NumberOfCredentials: 1,
+	// Names are only released after user verification, and only when the
+	// platform needs them to let the user pick an account.
+	includeUserDetails := userVerified && total > 1
+	response := makeAssertionResponse(args.RPID, args.ClientDataHash, flags, first, discoverable, includeUserDetails)
+	if total > 1 {
+		pending := &pendingAssertions{
+			relyingPartyID:     args.RPID,
+			clientDataHash:     args.ClientDataHash,
+			flags:              flags,
+			includeUserDetails: includeUserDetails,
+			remaining:          remaining,
+			expires:            time.Now().Add(getNextAssertionTimeout),
+		}
+		// If another command arrived while this one waited for approval, the
+		// sequence has already ended: answer with this one assertion only,
+		// and leave any sequence the other command started untouched.
+		if server.startAssertionSequence(generation, pending) {
+			response.NumberOfCredentials = total
+		}
 	}
 
 	ctapLogger.Printf("GET ASSERTION RESPONSE: %#v\n\n", response)
