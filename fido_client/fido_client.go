@@ -197,6 +197,9 @@ func (client *DefaultFIDOClient) NewPrivateKey() *ecdsa.PrivateKey {
 func (client *DefaultFIDOClient) NewAuthenticationCounterId() uint32 {
 	num := client.authenticationCounter
 	client.authenticationCounter++
+	// Persist so the counter never goes backwards after a restart; relying
+	// parties may treat a decreasing counter as a cloned authenticator.
+	client.saveData()
 	return num
 }
 
@@ -264,6 +267,11 @@ func (client *DefaultFIDOClient) loadData() {
 	data := client.dataSaver.RetrieveData()
 	if data != nil {
 		client.importData(data, client.dataSaver.Passphrase())
+	} else {
+		// Persist newly generated device secrets right away. U2F registration
+		// does not otherwise save, so a fresh sealing key would be lost on
+		// restart and existing U2F key handles could no longer be opened.
+		client.saveData()
 	}
 }
 
