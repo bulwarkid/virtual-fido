@@ -113,12 +113,17 @@ func (vault *IdentityVault) Import(sources []SavedCredentialSource) error {
 			}
 			key = &cose.SupportedCOSEPrivateKey{ECDSA: oldFormatKey}
 		}
+		// Copy before taking addresses. go.mod targets Go 1.19, where the loop
+		// variable is shared between iterations, so &source.RelyingParty would
+		// point every credential at the last source's relying party and user.
+		relyingParty := source.RelyingParty
+		user := source.User
 		decodedSource := CredentialSource{
 			Type:             source.Type,
 			ID:               source.ID,
 			PrivateKey:       key,
-			RelyingParty:     &source.RelyingParty,
-			User:             &source.User,
+			RelyingParty:     &relyingParty,
+			User:             &user,
 			SignatureCounter: source.SignatureCounter,
 		}
 		vault.AddIdentity(&decodedSource)
