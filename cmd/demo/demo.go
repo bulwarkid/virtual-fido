@@ -1,7 +1,7 @@
 package main
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -101,7 +101,12 @@ func createClient() *fido_client.DefaultFIDOClient {
 	caPrivateKey, err := identities.CreateCAPrivateKey()
 	checkErr(err, "Could not generate attestation CA private key")
 	certificateAuthority, err := identities.CreateSelfSignedCA(caPrivateKey)
-	encryptionKey := sha256.Sum256([]byte("test"))
+	checkErr(err, "Could not create attestation CA")
+	// Random per-device key that seals U2F key handles. For an existing vault,
+	// the key saved in the vault replaces this one when the vault is loaded.
+	var encryptionKey [32]byte
+	_, err = rand.Read(encryptionKey[:])
+	checkErr(err, "Could not generate device encryption key")
 
 	virtual_fido.SetLogOutput(os.Stdout)
 	if verbose {

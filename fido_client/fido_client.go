@@ -127,7 +127,7 @@ func (client DefaultFIDOClient) ApproveAccountCreation(relyingParty string) bool
 
 func (client DefaultFIDOClient) ApproveAccountLogin(credentialSource *identities.CredentialSource) bool {
 	params := ClientActionRequestParams{
-		RelyingParty: credentialSource.RelyingParty.Name,
+		RelyingParty: credentialSource.RelyingParty.ID,
 		UserName:     credentialSource.User.Name,
 	}
 	return client.requestApprover.ApproveClientAction(ClientActionFIDOGetAssertion, params)
