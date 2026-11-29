@@ -232,7 +232,7 @@ func (server *CTAPServer) handleMakeCredential(data []byte) []byte {
 		}
 	}
 
-	if !server.client.ApproveAccountCreation(args.RP.Name) {
+	if !server.client.ApproveAccountCreation(args.RP.ID) {
 		ctapLogger.Printf("ERROR: Unapproved action (Create account)")
 		return []byte{byte(ctap2ErrOperationDenied)}
 	}
@@ -529,7 +529,7 @@ func (server *CTAPServer) handleSetPIN(args clientPINArgs) []byte {
 	pinHash := crypto.HashSHA256(decryptedPIN)[:16]
 	server.client.SetPINRetries(8)
 	server.client.SetPINHash(pinHash)
-	ctapLogger.Printf("SETTING PIN HASH: %v\n\n", hex.EncodeToString(pinHash))
+	unsafeCtapLogger.Printf("SETTING PIN HASH: %v\n\n", hex.EncodeToString(pinHash))
 	return []byte{byte(ctap1ErrSuccess)}
 }
 
@@ -571,10 +571,10 @@ func (server *CTAPServer) handleGetPINToken(args clientPINArgs) []byte {
 	sharedSecret := server.getPINSharedSecret(*args.KeyAgreement)
 	server.client.SetPINRetries(server.client.PINRetries() - 1)
 	pinHash := server.decryptPINHash(sharedSecret, args.PINHashEncoding)
-	ctapLogger.Printf("TRYING PIN HASH: %v\n\n", hex.EncodeToString(pinHash))
+	unsafeCtapLogger.Printf("TRYING PIN HASH: %v\n\n", hex.EncodeToString(pinHash))
 	if !bytes.Equal(pinHash, server.client.PINHash()) {
 		// TODO: Handle mismatch here by regening the key agreement key
-		ctapLogger.Printf("MISMATCH: Provided PIN %v doesn't match stored PIN %v\n\n", hex.EncodeToString(pinHash), hex.EncodeToString(server.client.PINHash()))
+		unsafeCtapLogger.Printf("MISMATCH: Provided PIN %v doesn't match stored PIN %v\n\n", hex.EncodeToString(pinHash), hex.EncodeToString(server.client.PINHash()))
 		return []byte{byte(ctap2ErrPINInvalid)}
 	}
 	server.client.SetPINRetries(8)

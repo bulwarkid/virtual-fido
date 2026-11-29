@@ -24,7 +24,7 @@ func NewUSBIPServer(devices []USBIPDevice) *USBIPServer {
 
 func (server *USBIPServer) Start() {
 	usbipLogger.Println("Starting USBIP server...")
-	listener, err := net.Listen("tcp", ":3240")
+	listener, err := net.Listen("tcp", "127.0.0.1:3240")
 	util.CheckErr(err, "Could not create listener")
 	for {
 		connection, err := listener.Accept()
