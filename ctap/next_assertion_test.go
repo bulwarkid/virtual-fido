@@ -2,6 +2,7 @@ package ctap
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ type multiAccountTestClient struct {
 	accountChoices []int
 	// pinToken is set to make the client support PIN (user verification).
 	pinToken []byte
+	// onApprove runs once, while the next account choice waits for approval.
+	onApprove func()
 }
 
 func (client *multiAccountTestClient) SupportsPIN() bool {
@@ -57,6 +60,11 @@ func (client *multiAccountTestClient) ApproveAccountLogin(credentialSource *iden
 }
 
 func (client *multiAccountTestClient) ApproveAccountChoice(relyingPartyID string, accountCount int) bool {
+	if client.onApprove != nil {
+		hook := client.onApprove
+		client.onApprove = nil
+		hook()
+	}
 	client.accountChoices = append(client.accountChoices, accountCount)
 	return !client.deny
 }
@@ -328,5 +336,43 @@ func TestClientWithoutListerUsesSingleCredential(t *testing.T) {
 	}
 	if status, _ := getNextAssertionForTest(t, server); status != ctap2ErrNotAllowed {
 		t.Fatalf("Expected NOT_ALLOWED, got 0x%x", status)
+	}
+}
+
+func TestOverlappingGetAssertionKeepsTheNewerSequence(t *testing.T) {
+	const otherRP = "mail.example"
+	client := &multiAccountTestClient{}
+	server := NewCTAPServer(client)
+	client.addAccount(multiAccountRP, 1, "alice")
+	client.addAccount(multiAccountRP, 2, "bob")
+	otherOlder := client.addAccount(otherRP, 3, "carol")
+	client.addAccount(otherRP, 4, "dave")
+
+	// While the first request waits for approval, a request for another
+	// relying party arrives on a different channel and completes.
+	client.onApprove = func() {
+		args := map[int]interface{}{1: otherRP, 2: multiAccountClientDataHash()}
+		status, other := sendAssertionCommand(t, server, ctapCommandGetAssertion, args)
+		if status != ctap1ErrSuccess || other.NumberOfCredentials != 2 {
+			t.Errorf("Overlapping getAssertion failed: 0x%x, numberOfCredentials %d", status, other.NumberOfCredentials)
+		}
+	}
+	status, first := getAssertionForTest(t, server, nil)
+	if status != ctap1ErrSuccess {
+		t.Fatalf("getAssertion failed: 0x%x", status)
+	}
+	if first.NumberOfCredentials != 0 {
+		t.Fatalf("A request overtaken by another command must answer with one assertion, got numberOfCredentials %d", first.NumberOfCredentials)
+	}
+
+	// The sequence that is still open belongs to the other relying party.
+	status, next := getNextAssertionForTest(t, server)
+	if status != ctap1ErrSuccess {
+		t.Fatalf("getNextAssertion failed: 0x%x", status)
+	}
+	checkAssertion(t, next, otherOlder)
+	otherRPHash := sha256.Sum256([]byte(otherRP))
+	if !bytes.Equal(next.AuthenticatorData[:32], otherRPHash[:]) {
+		t.Fatal("The next assertion must be for the relying party of the newer request")
 	}
 }

@@ -57,10 +57,44 @@ type getAssertionUser struct {
 	DisplayName string `cbor:"displayName,omitempty"`
 }
 
-func (server *CTAPServer) setPendingAssertions(pending *pendingAssertions) {
+// endAssertionSequence discards any getNextAssertion state. It is called for
+// every command other than authenticatorGetNextAssertion.
+func (server *CTAPServer) endAssertionSequence() {
 	server.nextAssertionLock.Lock()
 	defer server.nextAssertionLock.Unlock()
+	server.nextAssertion = nil
+	server.assertionGeneration++
+}
+
+func (server *CTAPServer) currentAssertionGeneration() uint64 {
+	server.nextAssertionLock.Lock()
+	defer server.nextAssertionLock.Unlock()
+	return server.assertionGeneration
+}
+
+// startAssertionSequence stores the state for authenticatorGetNextAssertion,
+// unless a command arrived since generation was read. Commands on different
+// CTAPHID channels can overlap while one waits for approval; without this
+// check the slower command would replace the state of the one that arrived
+// after it.
+func (server *CTAPServer) startAssertionSequence(generation uint64, pending *pendingAssertions) bool {
+	server.nextAssertionLock.Lock()
+	defer server.nextAssertionLock.Unlock()
+	if server.assertionGeneration != generation {
+		return false
+	}
 	server.nextAssertion = pending
+	return true
+}
+
+// abandonAssertionSequence discards pending, unless another sequence has
+// replaced it already.
+func (server *CTAPServer) abandonAssertionSequence(pending *pendingAssertions) {
+	server.nextAssertionLock.Lock()
+	defer server.nextAssertionLock.Unlock()
+	if server.nextAssertion == pending {
+		server.nextAssertion = nil
+	}
 }
 
 // takeNextAssertion removes and returns the ID of the next credential to
@@ -90,7 +124,7 @@ func (server *CTAPServer) handleGetNextAssertion() []byte {
 	credentialSource := server.selectAssertionSource(pending.relyingPartyID, credentialID)
 	if credentialSource == nil {
 		// The credential was removed since authenticatorGetAssertion.
-		server.setPendingAssertions(nil)
+		server.abandonAssertionSequence(pending)
 		return []byte{byte(ctap2ErrNotAllowed)}
 	}
 	response := makeAssertionResponse(pending.relyingPartyID, pending.clientDataHash, pending.flags, credentialSource, true, pending.includeUserDetails)

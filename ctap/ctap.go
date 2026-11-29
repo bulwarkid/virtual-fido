@@ -101,6 +101,10 @@ type CTAPServer struct {
 	// nextAssertion holds the credentials still to be returned by
 	// authenticatorGetNextAssertion, or nil.
 	nextAssertion *pendingAssertions
+	// assertionGeneration changes whenever a command other than
+	// authenticatorGetNextAssertion arrives. A getAssertion that waited for
+	// approval uses it to notice that another command arrived meanwhile.
+	assertionGeneration uint64
 }
 
 func NewCTAPServer(client CTAPClient) *CTAPServer {
@@ -112,7 +116,7 @@ func (server *CTAPServer) HandleMessage(data []byte) []byte {
 	ctapLogger.Printf("CTAP COMMAND: %s\n\n", ctapCommandDescriptions[command])
 	if command != ctapCommandGetNextAssertion {
 		// Any other command ends a getNextAssertion sequence.
-		server.setPendingAssertions(nil)
+		server.endAssertionSequence()
 	}
 	switch command {
 	case ctapCommandMakeCredential:
@@ -339,6 +343,7 @@ type getAssertionResponse struct {
 }
 
 func (server *CTAPServer) handleGetAssertion(data []byte) []byte {
+	generation := server.currentAssertionGeneration()
 	var flags authDataFlags = 0
 	var args getAssertionArgs
 	err := cbor.Unmarshal(data, &args)
@@ -429,15 +434,20 @@ func (server *CTAPServer) handleGetAssertion(data []byte) []byte {
 	includeUserDetails := userVerified && total > 1
 	response := makeAssertionResponse(args.RPID, args.ClientDataHash, flags, first, discoverable, includeUserDetails)
 	if total > 1 {
-		response.NumberOfCredentials = total
-		server.setPendingAssertions(&pendingAssertions{
+		pending := &pendingAssertions{
 			relyingPartyID:     args.RPID,
 			clientDataHash:     args.ClientDataHash,
 			flags:              flags,
 			includeUserDetails: includeUserDetails,
 			remaining:          remaining,
 			expires:            time.Now().Add(getNextAssertionTimeout),
-		})
+		}
+		// If another command arrived while this one waited for approval, the
+		// sequence has already ended: answer with this one assertion only,
+		// and leave any sequence the other command started untouched.
+		if server.startAssertionSequence(generation, pending) {
+			response.NumberOfCredentials = total
+		}
 	}
 
 	ctapLogger.Printf("GET ASSERTION RESPONSE: %#v\n\n", response)
