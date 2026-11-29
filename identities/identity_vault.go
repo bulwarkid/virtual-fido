@@ -59,8 +59,8 @@ func (vault *IdentityVault) AddIdentity(source *CredentialSource) {
 func (vault *IdentityVault) DeleteIdentity(id []byte) bool {
 	for i, source := range vault.CredentialSources {
 		if bytes.Equal(source.ID, id) {
-			vault.CredentialSources[i] = vault.CredentialSources[len(vault.CredentialSources)-1]
-			vault.CredentialSources = vault.CredentialSources[:len(vault.CredentialSources)-1]
+			// Keep the remaining credentials in creation order.
+			vault.CredentialSources = append(vault.CredentialSources[:i], vault.CredentialSources[i+1:]...)
 			return true
 		}
 	}

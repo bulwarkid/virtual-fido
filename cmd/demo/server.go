@@ -37,6 +37,9 @@ type ClientSupport struct {
 func (support *ClientSupport) ApproveClientAction(action fido_client.ClientAction, params fido_client.ClientActionRequestParams) bool {
 	switch action {
 	case fido_client.ClientActionFIDOGetAssertion:
+		if params.AccountCount > 1 {
+			return prompt(fmt.Sprintf("Approve login for \"%s\" (%d accounts, you will choose one) (Y/n)?", params.RelyingParty, params.AccountCount))
+		}
 		return prompt(fmt.Sprintf("Approve login for \"%s\" with identity \"%s\" (Y/n)?", params.RelyingParty, params.UserName))
 	case fido_client.ClientActionFIDOMakeCredential:
 		return prompt(fmt.Sprintf("Approve account creation for \"%s\" (Y/n)?", params.RelyingParty))

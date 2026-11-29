@@ -17,6 +17,10 @@ type ClientAction uint8
 type ClientActionRequestParams struct {
 	RelyingParty string
 	UserName     string
+	// AccountCount is set for ClientActionFIDOGetAssertion when several
+	// accounts can sign in; the platform then lets the user pick one and
+	// UserName is empty.
+	AccountCount int
 }
 
 const (
@@ -118,6 +122,19 @@ func (client *DefaultFIDOClient) GetAssertionSource(relyingPartyID string, allow
 	return credentialSource
 }
 
+// ListAssertionSources returns every credential that can answer a
+// getAssertion request, most recently created first. Unlike
+// GetAssertionSource it does not advance a signature counter or save.
+func (client *DefaultFIDOClient) ListAssertionSources(relyingPartyID string, allowList []webauthn.PublicKeyCredentialDescriptor) []*identities.CredentialSource {
+	// The vault keeps credentials in the order they were created.
+	sources := client.vault.GetMatchingCredentialSources(relyingPartyID, allowList)
+	newestFirst := make([]*identities.CredentialSource, 0, len(sources))
+	for i := len(sources) - 1; i >= 0; i-- {
+		newestFirst = append(newestFirst, sources[i])
+	}
+	return newestFirst
+}
+
 func (client DefaultFIDOClient) ApproveAccountCreation(relyingParty string) bool {
 	params := ClientActionRequestParams{
 		RelyingParty: relyingParty,
@@ -129,6 +146,16 @@ func (client DefaultFIDOClient) ApproveAccountLogin(credentialSource *identities
 	params := ClientActionRequestParams{
 		RelyingParty: credentialSource.RelyingParty.Name,
 		UserName:     credentialSource.User.Name,
+	}
+	return client.requestApprover.ApproveClientAction(ClientActionFIDOGetAssertion, params)
+}
+
+// ApproveAccountChoice asks the user to approve a login to a relying party
+// where several accounts are available.
+func (client DefaultFIDOClient) ApproveAccountChoice(relyingPartyID string, accountCount int) bool {
+	params := ClientActionRequestParams{
+		RelyingParty: relyingPartyID,
+		AccountCount: accountCount,
 	}
 	return client.requestApprover.ApproveClientAction(ClientActionFIDOGetAssertion, params)
 }
